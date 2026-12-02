@@ -12,7 +12,7 @@ git clone https://github.com/Jamitheone/focal-lite && cd focal-lite
 ./build/focal-lite
 ```
 
-Needs macOS 12 or later and the Swift compiler (`xcode-select --install` if you do not have it). A focus ring appears in the menu bar with the minutes left in your block. Quit from that menu at any time.
+Needs macOS 13 or later (Intel or Apple silicon) and the Swift compiler (`xcode-select --install` if you do not have it). A focus ring appears in the menu bar with the minutes left in your block. Quit from that menu at any time.
 
 ## Free, and what the full version adds
 
@@ -24,9 +24,10 @@ The full version of Focal adds block and break lengths that adapt to your day, s
 
 - **Blocks.** Time only counts while you are at the keyboard or mouse. Short pauses (under 2 minutes) still count as working, so reading does not reset anything.
 - **Blur.** Past the end of a block, the blur builds in 5 stages, one stage per 2 minutes of overtime by default. From stage 3 a plain message tells you how far over you are.
-- **Breaks.** Stay away for the full break length and the blur clears and a new block starts. Stepping away for a couple of minutes eases the blur back down.
+- **Breaks.** Stay away for the full break length and the blur clears and a new block starts. Stepping away for a couple of minutes eases the blur back down. A closed lid or a long stall counts as time away, and your blur and override count survive a restart.
 - **Calls are never blurred.** If the microphone is in use, or Zoom, Teams, FaceTime or Google Meet is in front, Focal Lite pauses.
 - **Override, with a cost.** "Override with a reason" gives you 15 more minutes if you type a real reason (15 characters or more). There is a short cooldown and a daily cap (2 by default), and every override is logged on your Mac so you can see your own pattern.
+- **Start my break now** from the menu jumps straight to the break screen with a countdown.
 - **Pause 1 hour** from the menu for anything else.
 
 Focal Lite is a strong nudge, not a lockout. The overlay never blocks clicks or keys, and Quit always works.
@@ -61,7 +62,7 @@ Builds the app, runs the logic self-test (`./build/focal-lite --selftest`), then
 Sources/Core.swift       timing, blur stages, overrides, config. Pure logic, no UI.
 Sources/App/main.swift   menu bar app, overlay, settings panel, self-test
 Sources/Icon.swift       the menu bar glyph
-build.sh                 one swiftc call
+build.sh                 universal swiftc build
 test_focal_lite.py       build + self-test + headless launch
 ```
 

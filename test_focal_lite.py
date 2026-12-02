@@ -24,6 +24,22 @@ BASE = '"workMin":45,"breakMin":5,"stageEveryMin":2,"holdSec":120,"easeAfterSec"
 assert "smoke ok: 50.0 min block" in smoke()                                              # no config yet: defaults
 assert "card 00FF88 44pt bottom" in smoke('{' + BASE + ',"card":{"hex":"00ff88","size":44,"pos":"bottom"}}')   # saved message style is honored
 assert "smoke ok: 45.0 min block" in smoke('{' + BASE + ',"breakSound":true}')            # your block length is what runs
-assert "smoke ok: 45.0 min block" in smoke('{' + BASE + ',"adaptive":true,"wakeTs":0,"license":""}')  # a config from an older build still loads
+assert "smoke ok: 45.0 min block" in smoke('{' + BASE + ',"someFutureKey":1}')              # unknown keys from another build are ignored
+assert "smoke ok: 45.0 min block" in smoke('{"workMin":45}')                              # missing keys take the defaults, the saved value is kept
+assert "smoke ok: 50.0 min block" in smoke('{"workMin":0}')                               # an unusable value falls back to a clean config
 assert "smoke ok: 50.0 min block" in smoke("not json")                                    # a broken config falls back to defaults
+
+# the shipped binary must open on macOS 13+ and on both chips
+import re
+archs = subprocess.run(["lipo", "-archs", str(H / "build/focal-lite")], capture_output=True, text=True).stdout.split()
+assert set(archs) == {"arm64", "x86_64"}, archs
+vt = subprocess.run(["vtool", "-show-build", str(H / "build/focal-lite")], capture_output=True, text=True).stdout
+mins = re.findall(r"minos (\d+)\.", vt)
+assert mins and all(int(m) <= 13 for m in mins), f"minos too new: {mins}"
+# a state file left by an earlier run is read at launch without crashing, junk state is ignored
+with tempfile.TemporaryDirectory() as home:
+    d = Path(home) / "cfg"; d.mkdir(); (d / "state.json").write_text("junk")
+    env = {**os.environ, "FOCAL_LITE_DIR": str(d), "FOCAL_LITE_AGENT_DIR": str(Path(home) / "a")}
+    s = subprocess.run([str(H / "build/focal-lite"), "--smoke"], capture_output=True, text=True, timeout=20, env=env)
+    assert "smoke ok" in s.stdout, s.stdout + s.stderr
 print("focal-lite all ok")

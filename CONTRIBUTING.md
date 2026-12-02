@@ -18,7 +18,7 @@ The test builds the app, runs the logic self-test and does a headless launch aga
 - **Logic goes in `Sources/Core.swift` with an assert in the self-test.** UI stays in `Sources/App/main.swift`.
 - **Old configs must keep loading.** New settings are optional fields with a default.
 - **It stays a nudge.** Nothing that blocks input, hides Quit or makes the app hard to stop.
-- **Adaptive lengths stay out.** Lengths that adapt to your day are the paid full version, which is what funds this work. Everything else is fair game.
+- **Fixed lengths stay.** Lengths that change through the day are part of the paid full version, which is what funds this work. Everything else is fair game.
 - **Small pull requests.** One change, described in plain words, with what you tested.
 
 ## Things we would like help with

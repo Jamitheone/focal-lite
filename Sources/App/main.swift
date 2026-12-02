@@ -9,12 +9,18 @@ let cfgURL = supportDir.appendingPathComponent("config.json")
 // FOCAL_LITE_AGENT_DIR keeps tests from writing the real ~/Library/LaunchAgents
 let agentDir = ProcessInfo.processInfo.environment["FOCAL_LITE_AGENT_DIR"].map { URL(fileURLWithPath: $0) }
     ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+let stateURL = supportDir.appendingPathComponent("state.json")
 let logURL = supportDir.appendingPathComponent("overrides.log")
 
-func loadCfg() -> Config { (try? JSONDecoder().decode(Config.self, from: Data(contentsOf: cfgURL))) ?? Config() }
+func loadCfg() -> Config { (try? Data(contentsOf: cfgURL)).map(decodeConfig) ?? Config() }
 func saveCfg(_ c: Config) {
     try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
-    try? JSONEncoder().encode(c).write(to: cfgURL)
+    try? JSONEncoder().encode(c).write(to: cfgURL, options: .atomic)
+}
+func loadState() -> Saved? { (try? Data(contentsOf: stateURL)).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } }
+func saveState(_ s: Saved) {
+    try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+    try? JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
 }
 func appendLog(_ s: String) {
     try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -43,14 +49,52 @@ func selftest() -> Int32 {
     t += 25
     var logged = ""; m.log = { logged = $0 }
     ok(m.grant(reason: "client call starts in five minutes", now: t) == nil && logged.contains("client call"), "override works and is logged")
-    o = m.tick(now: t + 1, idle: 0, onCall: false, today: "d"); ok(o.granted && o.stage == 0, "grant clears the blur")
-    t += 1000; _ = m.grant(reason: "second real reason here ok", now: t)
-    ok(m.grant(reason: "third real reason here ok", now: t + 1) != nil, "daily cap of 2 enforced")
+    o = m.tick(now: t + 1, idle: 0, onCall: false, today: "d"); ok(o.granted && o.stage == 0 && o.grantLeftSec > 800, "grant clears the blur")
+    ok(m.grant(reason: "another real reason right now", now: t + 2) != nil && m.grantsToday == 1, "no second override while one is running")
+    t += 1; run(14 * 60); ok(o.granted && m.overSec == 0, "overtime does not pile up behind an override")
+    run(3 * 60); ok(!o.granted && o.stage >= 1 && o.stage <= 2, "after the override the blur ramps again, it does not slam back at full")
+    run(10 * 60); ok(m.grant(reason: "second real reason here ok", now: t) == nil, "second override ok")
+    run(16 * 60 + 10 * 60)
+    ok(m.grant(reason: "third real reason here ok", now: t) == "Daily override limit reached (2).", "daily cap of 2 enforced")
     ok(m.overrideCopy == "Overrides: 2 per day, none left today", "copy says none left after the cap")
     let mc = Machine(cfg: Config())
     ok(mc.overrideCopy == "Overrides: 2 per day, 1 left" || mc.overrideCopy == "Overrides: 2 per day, 2 left", "copy fresh day")
     mc.grantsToday = 1; ok(mc.overrideCopy == "Overrides: 2 per day, 1 left", "copy shows 1 left")
     mc.cfg.maxGrantsPerDay = 0; ok(mc.overrideCopy == "Overrides: off", "copy when cap is 0")
+    // nothing to override when nothing is blurred
+    let calm = Machine(cfg: c); calm.cycle = (50, 5)
+    ok(calm.grant(reason: "a perfectly long reason here", now: 5) == "Nothing to override right now." && calm.grantsToday == 0, "an override with no blur up is refused and costs nothing")
+    // sleep or a stalled app: a wall-clock gap is a break even though input idle reads 0 on wake
+    let sl = Machine(cfg: c); sl.cycle = (50, 5); var st = 5000.0
+    for _ in 0..<(55 * 60) { st += 1; _ = sl.tick(now: st, idle: 0, onCall: false, today: "d") }
+    ok(sl.overSec > 0, "setup: overtime before sleep")
+    st += 3600; let woke = sl.tick(now: st, idle: 0, onCall: false, today: "d")
+    ok(woke.stage == 0 && sl.overSec == 0 && sl.activeSec <= 5 && woke.breaksToday == 1, "an hour asleep counts as the break")
+    // a real break is counted even while paused
+    let pz = Machine(cfg: c); pz.cycle = (50, 5); var pt = 9000.0
+    for _ in 0..<(52 * 60) { pt += 1; _ = pz.tick(now: pt, idle: 0, onCall: false, today: "d") }
+    pt += 1; _ = pz.tick(now: pt, idle: 400, onCall: true, today: "d")
+    ok(pz.overSec == 0 && pz.activeSec == 0, "a break taken during a call still clears the block")
+    // start my break now
+    let sb = Machine(cfg: c); sb.cycle = (50, 5); sb.startBreak()
+    let sbo = sb.tick(now: 50, idle: 0, onCall: false, today: "d")
+    ok(sbo.stage == 5 && !sbo.reason.isEmpty && sbo.breakLeftSec == 300, "start break now shows the card with the full countdown")
+    ok(sb.tick(now: 51, idle: 120, onCall: false, today: "d").breakLeftSec == 180, "break countdown follows idle time")
+    // state survives a relaunch: no free reset of the blur or the daily cap
+    let s1 = Machine(cfg: c); s1.cycle = (50, 5); s1.day = "d"; s1.activeSec = 3100; s1.overSec = 400; s1.grantsToday = 2; s1.focusTodaySec = 9000
+    let snap = s1.snapshot(now: 1000)
+    let s2 = Machine(cfg: c); s2.cycle = (50, 5); s2.restore(snap, now: 1030, today: "d")
+    ok(s2.overSec == 400 && s2.grantsToday == 2 && s2.focusTodaySec == 9000, "quit and relaunch keeps the blur and the override cap")
+    let s3 = Machine(cfg: c); s3.cycle = (50, 5); s3.restore(snap, now: 1000 + 600, today: "d")
+    ok(s3.overSec == 0 && s3.grantsToday == 2 && s3.breaksToday == 1, "quit for a full break length counts as the break, cap still holds")
+    let s4 = Machine(cfg: c); s4.restore(snap, now: 90_000, today: "e"); ok(s4.grantsToday == 0 && s4.overSec == 0, "a new day starts clean")
+    // config from an older build: missing keys take defaults, junk falls back to a clean config
+    let dc = decodeConfig(Data(#"{"workMin":45,"breakMin":6,"stageEveryMin":2,"holdSec":120}"#.utf8))
+    ok(dc.workMin == 45 && dc.breakMin == 6 && dc.maxGrantsPerDay == 2, "partial config keeps its settings and fills the rest")
+    ok(decodeConfig(Data("garbage".utf8)).workMin == 50 && decodeConfig(Data(#"{"workMin":0}"#.utf8)).workMin == 50, "corrupt config falls back to defaults")
+    // settings apply now, not after the next break
+    var rc = Config(); rc.workMin = 50; let rm = Machine(cfg: rc); rm.cycle = rm.lengths()
+    rm.cfg.workMin = 25; rm.refreshCycle(); ok(rm.cycle.work == 25, "a new block length applies at once")
     // start at login
     let ad = FileManager.default.temporaryDirectory.appendingPathComponent("fl-agent-\(getpid())"); defer { try? FileManager.default.removeItem(at: ad) }
     ok(!launchAtLoginOn(dir: ad), "login item off by default")
@@ -65,8 +109,8 @@ func selftest() -> Int32 {
     ok(CardStyle(hex: "nope", size: 500, pos: "left").clamped() == CardStyle(hex: "FFFFFF", size: 72, pos: "center"), "bad style falls back and clamps")
     ok(CardStyle(hex: "#ff0000", size: 2, pos: "top").clamped().size == 16, "size floor is 16")
     ok(cardOriginY(pos: "top", screenH: 1000, boxH: 100) > cardOriginY(pos: "center", screenH: 1000, boxH: 100) && cardOriginY(pos: "center", screenH: 1000, boxH: 100) > cardOriginY(pos: "bottom", screenH: 1000, boxH: 100), "top above center above bottom")
-    let old = try? JSONDecoder().decode(Config.self, from: Data(#"{"adaptive":true,"workMin":45,"breakMin":5,"stageEveryMin":2,"holdSec":120,"easeAfterSec":120,"easeRate":2,"grantMin":15,"maxGrantsPerDay":2,"reasonMinChars":15,"cooldownSec":20,"pausedUntil":0,"wakeTs":0,"license":""}"#.utf8))
-    ok(old?.workMin == 45 && old?.style == CardStyle(), "config saved by an older build (extra keys) still loads")
+    let old = try? JSONDecoder().decode(Config.self, from: Data(#"{"workMin":45,"breakMin":5,"stageEveryMin":2,"holdSec":120,"easeAfterSec":120,"easeRate":2,"grantMin":15,"maxGrantsPerDay":2,"reasonMinChars":15,"cooldownSec":20,"pausedUntil":0,"someFutureKey":1}"#.utf8))
+    ok(old?.workMin == 45 && old?.style == CardStyle(), "config with unknown keys still loads")
     var cs = Config(); cs.card = CardStyle(hex: "00FF00", size: 40, pos: "bottom")
     ok((try? JSONDecoder().decode(Config.self, from: JSONEncoder().encode(cs)))?.style.size == 40, "card style survives save and load")
     // break chime: off by default, once per overtime episode when on, old configs still load
@@ -108,15 +152,19 @@ func micInUse() -> Bool {
     a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     return AudioObjectGetPropertyData(dev, &a, 0, nil, &sz, &run) == 0 && run != 0
 }
+func clock(_ sec: Double) -> String { String(format: "%d:%02d", Int(sec) / 60, Int(sec) % 60) }
+func num(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(v) }
+let dayFmt: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f }()
 let callApps: Set<String> = ["us.zoom.xos", "com.microsoft.teams2", "com.apple.FaceTime", "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan"]
 func onCall() -> Bool { micInUse() || callApps.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") }
 
 // MARK: overlay
 let blurCurve: [CGFloat] = [0, 0.30, 0.92, 1, 1, 1], tintCurve: [CGFloat] = [0, 0.08, 0.30, 0.45, 0.55, 0.65]
-func lerp(_ a: [CGFloat], _ l: CGFloat) -> CGFloat { let i = min(4, Int(l)); return a[i] + (a[i + 1] - a[i]) * (min(5, l) - CGFloat(i)) }
+func lerp(_ a: [CGFloat], _ l: CGFloat) -> CGFloat { let i = min(4, max(0, Int(l))); return a[i] + (a[i + 1] - a[i]) * (min(5, max(0, l)) - CGFloat(i)) }
 
 final class Overlay {
     var wins: [NSWindow] = []
+    var frames: [NSRect] = []
     var style = CardStyle()
     func nsColor(_ hex: String) -> NSColor { let c = parseHex(hex) ?? (1, 1, 1); return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1) }
     func restyle() {
@@ -128,20 +176,29 @@ final class Overlay {
             let tw = v.frame.width * 0.6, th = c.stringValue.isEmpty ? 0 : c.attributedStringValue.boundingRect(with: NSSize(width: tw, height: 4000), options: [.usesLineFragmentOrigin]).height
             let boxH = max(Double(style.size) * 1.5, Double(th.rounded(.up)) + 4)
             c.frame = NSRect(x: v.frame.width * 0.2, y: CGFloat(cardOriginY(pos: style.pos, screenH: Double(h), boxH: boxH)), width: v.frame.width * 0.6, height: CGFloat(boxH))
+            if let n = v.subviews.first(where: { $0.identifier?.rawValue == "count" }) as? NSTextField {     // break countdown sits just under the message
+                let ch = CGFloat(style.size) * 2.2
+                n.font = .monospacedDigitSystemFont(ofSize: CGFloat(style.size) * 1.8, weight: .light); n.textColor = nsColor(style.hex)
+                n.frame = NSRect(x: 0, y: max(8, c.frame.minY - ch - 8), width: v.frame.width, height: ch)
+            }
         }
     }
     func ensure() {
-        guard wins.count != NSScreen.screens.count else { return }
+        let now = NSScreen.screens.map { $0.frame }
+        guard now != frames else { return }          // was: only the screen COUNT, so a resolution or arrangement change left a stale overlay
+        frames = now
         wins.forEach { $0.orderOut(nil) }; wins = []
         for s in NSScreen.screens {
             let w = NSWindow(contentRect: s.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            w.level = .screenSaver; w.isOpaque = false; w.backgroundColor = .clear; w.ignoresMouseEvents = true
-            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            w.setFrame(s.frame, display: false)
+            w.level = .screenSaver; w.isOpaque = false; w.backgroundColor = .clear; w.ignoresMouseEvents = true; w.isReleasedWhenClosed = false
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             let v = NSVisualEffectView(frame: NSRect(origin: .zero, size: s.frame.size)); v.material = .fullScreenUI; v.blendingMode = .behindWindow; v.state = .active
             let t = NSView(frame: v.frame); t.wantsLayer = true; t.layer?.backgroundColor = NSColor.black.cgColor; t.identifier = NSUserInterfaceItemIdentifier("tint")
             let c = NSTextField(wrappingLabelWithString: ""); c.font = .systemFont(ofSize: 28, weight: .medium); c.textColor = .white; c.alignment = .center
             c.frame = NSRect(x: s.frame.width * 0.2, y: s.frame.height * 0.42, width: s.frame.width * 0.6, height: 120); c.identifier = NSUserInterfaceItemIdentifier("card")
-            w.contentView = v; v.addSubview(t); v.addSubview(c); wins.append(w)
+            let n = NSTextField(labelWithString: ""); n.alignment = .center; n.identifier = NSUserInterfaceItemIdentifier("count")
+            w.contentView = v; v.addSubview(t); v.addSubview(c); v.addSubview(n); wins.append(w)
         }
         restyle()
     }
@@ -149,10 +206,13 @@ final class Overlay {
         if o.stage == 0 { wins.forEach { $0.orderOut(nil) }; return }
         ensure()
         for w in wins {
-            guard let v = w.contentView else { continue }
-            v.alphaValue = lerp(blurCurve, CGFloat(o.level))
-            v.subviews.first { $0.identifier?.rawValue == "tint" }?.alphaValue = lerp(tintCurve, CGFloat(o.level))
+            guard let v = w.contentView as? NSVisualEffectView else { continue }
+            let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency   // Reduce Transparency turns the blur off, so dim instead
+            let blur = lerp(blurCurve, CGFloat(o.level)), tint = lerp(tintCurve, CGFloat(o.level))
+            v.alphaValue = solid ? 1 : blur; v.state = solid ? .inactive : .active
+            v.subviews.first { $0.identifier?.rawValue == "tint" }?.alphaValue = solid ? max(tint, blur * 0.9) : tint
             (v.subviews.first { $0.identifier?.rawValue == "card" } as? NSTextField)?.stringValue = o.stage >= 3 ? o.reason : ""
+            (v.subviews.first { $0.identifier?.rawValue == "count" } as? NSTextField)?.stringValue = o.stage >= 3 && o.breakLeftSec > 0 ? clock(o.breakLeftSec) : ""
             restyle()
             w.orderFrontRegardless()
         }
@@ -160,58 +220,65 @@ final class Overlay {
 }
 
 // MARK: app
-final class App: NSObject, NSApplicationDelegate {
-    var demo = false, item: NSStatusItem!, machine: Machine!, overlay = Overlay(), last = Out(), settings: NSWindow?
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var demo = false, item: NSStatusItem!, machine: Machine!, overlay = Overlay(), last = Out(), settings: NSWindow?, lastSave = 0.0
     var fields: [String: NSTextField] = [:]
+    var now: Double { Date().timeIntervalSince1970 }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        var c = loadCfg(); if c.workMin < 1 { c = Config() }
-        machine = Machine(cfg: c)
+        machine = Machine(cfg: loadCfg())
         machine.cycle = machine.lengths()
+        if let s = loadState() { machine.restore(s, now: now, today: dayFmt.string(from: Date())) }
         machine.log = appendLog; overlay.style = machine.cfg.style
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = focalTemplateIcon(); item.button?.imagePosition = .imageLeading
+        let menu = NSMenu(); menu.delegate = self; item.menu = menu     // built when opened. Was rebuilt every second, which fought an open menu
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let s = self, !s.demo else { return }; s.overlay.frames = []; s.overlay.show(s.last) }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         tick()
-        if CommandLine.arguments.contains("--smoke") { overlay.ensure(); print("smoke ok: \(last.workMin) min block, \(overlay.wins.count) screens, card \(overlay.style.hex) \(Int(overlay.style.size))pt \(overlay.style.pos)"); exit(0) }
+        if CommandLine.arguments.contains("--smoke") { overlay.ensure(); menuNeedsUpdate(menu); print("smoke ok: \(last.workMin) min block, \(overlay.wins.count) screens, card \(overlay.style.hex) \(Int(overlay.style.size))pt \(overlay.style.pos)"); exit(0) }
         if CommandLine.arguments.contains("--demo-overlay") {   // QA: hold a stage-3 overlay with the saved card style on screen
             demo = true; overlay.show(Out(level: 3, stage: 3, reason: "You worked 12 min past your 50 min block. Step away for 5 min."))
         }
         if CommandLine.arguments.contains("--settings") { openSettings(); NSApp.activate(ignoringOtherApps: true) }   // QA: show the panel on launch
     }
+    func applicationWillTerminate(_ n: Notification) { persist() }
+    func persist() { saveCfg(machine.cfg); saveState(machine.snapshot(now: now)); lastSave = now }
     func tick() {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        last = machine.tick(now: Date().timeIntervalSince1970, idle: idleSeconds(), onCall: onCall(), today: f.string(from: Date()))
+        last = machine.tick(now: now, idle: idleSeconds(), onCall: onCall(), today: dayFmt.string(from: Date()))
         if !demo { overlay.show(last) }
         if last.chime { NSSound(named: "Glass")?.play() }
-        item.button?.title = last.paused ? "Focal paused" : last.stage > 0 ? "Break now" : "Focal \(Int(last.minsLeft))m"
-        if Int(Date().timeIntervalSince1970) % 30 == 0 { saveCfg(machine.cfg) }
-        buildMenu()
+        item.button?.title = last.paused ? "Focal paused" : last.granted ? "Override \(clock(last.grantLeftSec))" : last.stage >= 3 ? "Break \(clock(last.breakLeftSec))" : last.stage > 0 ? "Wrap up" : "Focal \(Int(last.minsLeft.rounded(.up)))m"
+        if now - lastSave >= 30 { persist() }      // was: only when the wall clock landed on a multiple of 30, which a drifting timer can skip
     }
-    func buildMenu() {
-        let m = NSMenu()
-        m.addItem(withTitle: last.paused ? "Paused" : "Block \(Int(last.workMin)) min, break \(Int(last.breakMin)) min, \(Int(last.minsLeft)) min left", action: nil, keyEquivalent: "")
+    func menuNeedsUpdate(_ m: NSMenu) {
+        m.removeAllItems()
+        func add(_ t: String, _ a: Selector?, _ k: String = "") { let i = m.addItem(withTitle: t, action: a, keyEquivalent: k); if a != nil { i.target = self } }
+        add(last.paused ? "Paused" : "Block \(num(last.workMin)) min, break \(num(last.breakMin)) min, \(Int(last.minsLeft.rounded(.up))) min left", nil)
+        add("Today: \(Int(last.focusTodayMin) / 60)h \(Int(last.focusTodayMin) % 60)m focus, \(last.breaksToday) break\(last.breaksToday == 1 ? "" : "s")", nil)
         m.addItem(.separator())
-        m.addItem(withTitle: "Pause 1 hour", action: #selector(pause), keyEquivalent: "").target = self
-        if last.paused { m.addItem(withTitle: "Resume", action: #selector(resume), keyEquivalent: "").target = self }
-        m.addItem(withTitle: "Override with a reason…", action: #selector(override), keyEquivalent: "").target = self
-        m.addItem(withTitle: machine.overrideCopy, action: nil, keyEquivalent: "")
-        m.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
-        m.addItem(.separator()); m.addItem(withTitle: "Quit Focal Lite", action: #selector(quit), keyEquivalent: "q").target = self
-        item.menu = m
+        if now < machine.cfg.pausedUntil { add("Resume", #selector(resume)) } else { add("Pause 1 hour", #selector(pause)) }
+        if last.stage < 3 && !last.paused && !last.granted { add("Start my break now", #selector(breakNow)) }
+        if last.stage > 0 { add("Override with a reason…", #selector(override)) }
+        add(machine.overrideCopy, nil)
+        add("Settings…", #selector(openSettings), ",")
+        m.addItem(.separator()); add("Quit Focal Lite", #selector(quit), "q")
     }
-    @objc func pause() { machine.cfg.pausedUntil = Date().timeIntervalSince1970 + 3600; saveCfg(machine.cfg) }
-    @objc func resume() { machine.cfg.pausedUntil = 0; saveCfg(machine.cfg) }
-    @objc func quit() { saveCfg(machine.cfg); NSApp.terminate(nil) }
+    @objc func pause() { machine.cfg.pausedUntil = now + 3600; persist() }
+    @objc func resume() { machine.cfg.pausedUntil = 0; persist() }
+    @objc func breakNow() { machine.startBreak(); tick() }
+    @objc func quit() { NSApp.terminate(nil) }
+    func alert(_ t: String) { NSApp.activate(ignoringOtherApps: true); let a = NSAlert(); a.messageText = t; a.runModal() }
     func prompt(_ title: String, _ info: String) -> String? {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert(); a.messageText = title; a.informativeText = info; a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
-        let t = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24)); a.accessoryView = t
+        let t = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24)); a.accessoryView = t; a.window.initialFirstResponder = t
         return a.runModal() == .alertFirstButtonReturn ? t.stringValue : nil
     }
     @objc func override() {
-        guard let r = prompt("Override", "Why do you need 15 more minutes? This is logged on this Mac only.") else { return }
-        if let err = machine.grant(reason: r, now: Date().timeIntervalSince1970) { let a = NSAlert(); a.messageText = err; a.runModal() }
+        guard let r = prompt("Override", "Why do you need \(num(machine.cfg.grantMin)) more minutes? This is logged on this Mac only.") else { return }
+        if let err = machine.grant(reason: r, now: now) { alert(err) } else { persist(); tick() }
     }
     // MARK: settings panel
     var soundBox: NSButton!, loginBox: NSButton!
@@ -292,17 +359,17 @@ final class App: NSObject, NSApplicationDelegate {
     }
     @objc func closeSettings() { settings?.close() }
     @objc func saveSettings() {
-        func d(_ k: String) -> Double? { Double(fields[k]?.stringValue ?? "") }
-        if let v = d("workMin"), v >= 1 { machine.cfg.workMin = v }
-        if let v = d("breakMin"), v >= 1 { machine.cfg.breakMin = v }
-        if let v = d("stageEveryMin"), v >= 0.5 { machine.cfg.stageEveryMin = v }
-        if let v = d("maxGrantsPerDay"), v >= 0 { machine.cfg.maxGrantsPerDay = Int(v) }
-        if last.stage == 0 { machine.cycle = machine.lengths() }   // new lengths apply now unless a break is already due
+        func d(_ k: String) -> Double? { Double((fields[k]?.stringValue ?? "").trimmingCharacters(in: .whitespaces)) }
+        if let v = d("workMin") { machine.cfg.workMin = min(240, max(5, v)) }          // was: any number, a 100000 min block switched the app off
+        if let v = d("breakMin") { machine.cfg.breakMin = min(60, max(1, v)) }
+        if let v = d("stageEveryMin") { machine.cfg.stageEveryMin = min(10, max(0.5, v)) }
+        if let v = d("maxGrantsPerDay") { machine.cfg.maxGrantsPerDay = min(10, max(0, Int(v))) }
         machine.cfg.breakSound = soundBox.state == .on
         setLaunchAtLogin(loginBox.state == .on, exe: Bundle.main.executablePath ?? CommandLine.arguments[0], dir: agentDir)
         machine.cfg.card = draftStyle(); overlay.style = machine.cfg.style; overlay.restyle()
-        saveCfg(machine.cfg); settings?.close()
+        machine.refreshCycle()      // was: a new block length did nothing until the next break
+        persist(); settings?.close(); tick()
     }
 }
-let app = NSApplication.shared; app.setActivationPolicy(.accessory)
+let app = NSApplication.shared; app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
 let delegate = App(); app.delegate = delegate; app.run()

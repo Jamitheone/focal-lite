@@ -15,6 +15,17 @@ struct Config: Codable {
     var soundOn: Bool { breakSound ?? false }
 }
 
+/// Load a saved config. Missing keys take the defaults (so a partial or older file still loads), junk falls back to a clean config.
+func decodeConfig(_ data: Data) -> Config {
+    guard let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let base = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(Config())) as? [String: Any],
+          let d = try? JSONSerialization.data(withJSONObject: base.merging(saved) { _, s in s }),
+          let c = try? JSONDecoder().decode(Config.self, from: d), c.workMin >= 1, c.breakMin >= 1 else { return Config() }
+    return c
+}
+/// What survives a quit: without it a relaunch cleared the blur and reset the daily override cap.
+struct Saved: Codable { var day = "", grantsToday = 0, breaksToday = 0, focusTodaySec = 0.0, activeSec = 0.0, overSec = 0.0, grantUntil = 0.0, savedAt = 0.0 }
+
 /// User-set look of the overlay message: color (hex), size (pt), vertical position.
 struct CardStyle: Codable, Equatable {
     var hex = "FFFFFF", size = 28.0, pos = "center"
@@ -38,16 +49,17 @@ func cardOriginY(pos: String, screenH h: Double, boxH: Double) -> Double {
     switch pos { case "top": return h * 0.78 - boxH; case "bottom": return h * 0.12; default: return h * 0.5 - boxH / 2 }
 }
 
-struct Out { var level = 0.0, stage = 0, workMin = 50.0, breakMin = 5.0, minsLeft = 0.0, paused = false, granted = false, reason = "", chime = false }
+struct Out { var level = 0.0, stage = 0, workMin = 50.0, breakMin = 5.0, minsLeft = 0.0, paused = false, granted = false, reason = "", chime = false
+             var breakLeftSec = 0.0, grantLeftSec = 0.0, focusTodayMin = 0.0, breaksToday = 0, grantsLeft = 0 }
 
 final class Machine {
     var cfg: Config
-    var activeSec = 0.0, overSec = 0.0, lastNow = 0.0
+    var activeSec = 0.0, overSec = 0.0, lastNow = 0.0, focusTodaySec = 0.0
     var day = ""
     var grantUntil = 0.0, grantsToday = 0, stageSince = 0.0, lastGrantAsk = 0.0
     var log: (String) -> Void = { _ in }
     var cycle: (work: Double, brk: Double) = (50, 5)
-    var prevStage = 0
+    var prevStage = 0, breaksToday = 0
 
     init(cfg: Config) { self.cfg = cfg }
 
@@ -56,28 +68,49 @@ final class Machine {
     func lengths() -> (work: Double, brk: Double) { (cfg.workMin, cfg.breakMin) }
 
     func tick(now: Double, idle: Double, onCall: Bool, today: String) -> Out {
-        if today != day { day = today; grantsToday = 0 }
-        let dt = lastNow == 0 ? 0 : min(max(now - lastNow, 0), 5)
+        if today != day { day = today; grantsToday = 0; focusTodaySec = 0; breaksToday = 0 }
+        let gap = lastNow == 0 ? 0 : max(now - lastNow, 0)
+        let dt = min(gap, 5)
         lastNow = now
         let paused = now < cfg.pausedUntil || onCall
-        if paused { /* no progress, no blur */ }
-        else if idle >= cycle.brk * 60 { activeSec = 0; overSec = 0; cycle = lengths() }   // a real break
+        let away = max(idle, gap)                  // a slept Mac or a stalled app is time away too: input idle resets on wake
+        let granted = now < grantUntil
+        if away >= cycle.brk * 60 {                // a real break, counted even while paused or on a call
+            if activeSec >= 60 { breaksToday += 1 }
+            activeSec = 0; overSec = 0; cycle = lengths()
+        } else if paused { /* no progress, no blur */ }
         else if idle < cfg.holdSec {
-            activeSec += dt
-            if activeSec > cycle.work * 60 { overSec += dt }
+            activeSec += dt; focusTodaySec += dt
+            if activeSec > cycle.work * 60 && !granted { overSec += dt }   // an override buys real time: overtime does not pile up behind it
         } else if idle >= cfg.easeAfterSec { overSec = max(0, overSec - dt * cfg.easeRate) }
         var o = Out(); o.workMin = cycle.work; o.breakMin = cycle.brk; o.paused = paused
-        o.granted = now < grantUntil
-        o.level = (paused || o.granted) ? 0 : min(5, overSec / stageSec)
+        o.granted = granted
+        o.level = (paused || granted) ? 0 : min(5, overSec / stageSec)
         o.stage = o.level <= 0 ? 0 : min(5, Int(o.level.rounded(.up)))
         o.minsLeft = max(0, cycle.work - activeSec / 60)
+        o.breakLeftSec = max(0, cycle.brk * 60 - idle); o.grantLeftSec = max(0, grantUntil - now)
+        o.focusTodayMin = focusTodaySec / 60; o.breaksToday = breaksToday; o.grantsLeft = max(0, cfg.maxGrantsPerDay - grantsToday)
         o.chime = cfg.soundOn && prevStage == 0 && o.stage > 0   // once per overtime episode, not per stage
-        if !(paused || o.granted) { prevStage = o.stage }   // override/pause must not end the episode
+        if !(paused || granted) { prevStage = o.stage }   // override/pause must not end the episode
         if o.stage >= 3 {
             if stageSince == 0 { stageSince = now }
             o.reason = "You worked \(Int(overSec / 60)) min past your \(Int(cycle.work)) min block. Step away for \(Int(cycle.brk)) min."
         } else { stageSince = 0 }
         return o
+    }
+
+    /// Settings changed: apply the new lengths now, not after the next break.
+    func refreshCycle() { cycle = lengths() }
+    /// "Start my break now": jump straight to the break card.
+    func startBreak() { activeSec = max(activeSec, cycle.work * 60 + 1); overSec = 5 * stageSec }
+    func snapshot(now: Double) -> Saved {
+        Saved(day: day, grantsToday: grantsToday, breaksToday: breaksToday, focusTodaySec: focusTodaySec, activeSec: activeSec, overSec: overSec, grantUntil: grantUntil, savedAt: now)
+    }
+    func restore(_ s: Saved, now: Double, today: String) {
+        guard s.day == today, s.savedAt <= now else { return }          // another day, or a clock set backwards: start clean
+        day = s.day; grantsToday = s.grantsToday; breaksToday = s.breaksToday; focusTodaySec = s.focusTodaySec; grantUntil = s.grantUntil
+        if now - s.savedAt < cycle.brk * 60 { activeSec = s.activeSec; overSec = s.overSec }   // quit for a full break length = a break
+        else if s.activeSec >= 60 { breaksToday += 1 }
     }
 
     /// Menu copy for the daily override cap, e.g. "Overrides: 2 per day, 1 left".
@@ -89,10 +122,11 @@ final class Machine {
     /// Override: typed reason, cooldown after the card shows, daily cap. Returns nil on success or the refusal text.
     func grant(reason: String, now: Double) -> String? {
         let r = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if overSec <= 0 || now < grantUntil { return "Nothing to override right now." }   // was: burned a daily override with no blur up
         if grantsToday >= cfg.maxGrantsPerDay { return "Daily override limit reached (\(cfg.maxGrantsPerDay))." }
         if r.count < cfg.reasonMinChars { return "Give a real reason, at least \(cfg.reasonMinChars) characters." }
         if stageSince > 0 && now - stageSince < cfg.cooldownSec { return "Wait \(Int(cfg.cooldownSec - (now - stageSince))) more seconds." }
-        grantsToday += 1; grantUntil = now + cfg.grantMin * 60
+        grantsToday += 1; grantUntil = now + cfg.grantMin * 60; overSec = 0; stageSince = 0   // was: blur slammed back at full the second the grant ended
         log("\(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: now)))\t\(Int(cfg.grantMin))min\t\(r)")
         return nil
     }
