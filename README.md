@@ -14,6 +14,10 @@ git clone https://github.com/Jamitheone/focal-lite && cd focal-lite
 
 Needs macOS 13 or later (Intel or Apple silicon) and the Swift compiler (`xcode-select --install` if you do not have it). A focus ring appears in the menu bar with the minutes left in your block. Quit from that menu at any time.
 
+## In a browser, or on your phone
+
+`web/` is the same timer as an installable web app (PWA). Serve the folder over https (or `python3 -m http.server` and open localhost), then use Add to Home Screen on iPhone or Android, or Install in any desktop browser. It works offline after the first load, keeps its data on your device, and blurs only its own tab. Tests: `node web/test.js`.
+
 ## Free, and what the full version adds
 
 Focal Lite is free and open source, and it is the whole break timer: the blur, the pause, the override, every setting below. Nothing in it is locked or timed.
